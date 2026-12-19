@@ -130,8 +130,20 @@ if(d&&d.v===1&&Array.isArray(d.txns)&&d.txns.length){
     </div>
     <div class="topbar-meta" id="topbarMeta">—</div>
     <div style="display:flex;gap:8px;align-items:center;">
+      <button class="btn-primary" id="btnWrapped" style="background: linear-gradient(45deg, #ff416c, #ff4b2b); border: none; padding: 6px 14px; margin: 0; font-weight: 600; display:none;" onclick="triggerWrapped()">✨ Generate Wrapped</button>
       <button class="btn-ghost" id="dlBtn" style="display:none;" onclick="downloadExcel()">↓ Excel</button>
-      <button class="btn-ghost" onclick="resetApp()">↑ New upload</button>
+      <input type="file" id="addStatementInput" accept=".pdf" style="display:none;">
+      <button class="btn-ghost" onclick="triggerAddStatement()">+ Add statement</button>
+      <button class="btn-ghost" onclick="resetApp()">× Clear all</button>
+    </div>
+  </div>
+
+  <!-- WRAPPED MODAL -->
+  <div id="wrappedModal" style="display:none; position:fixed; inset:0; z-index:99999; background:rgba(0,0,0,0.95); backdrop-filter:blur(20px); overflow-y:auto; padding:40px 20px;">
+    <div style="max-width:800px; margin:0 auto; position:relative;">
+      <button onclick="document.getElementById('wrappedModal').style.display='none'" style="position:absolute; right:0; top:-20px; background:none; border:none; color:white; font-size:32px; cursor:pointer;">×</button>
+      <h1 style="text-align:center; font-size:36px; font-weight:700; background:linear-gradient(45deg,#ff416c,#ff4b2b); -webkit-background-clip:text; -webkit-text-fill-color:transparent; margin-bottom:40px;">SpendLens Wrapped</h1>
+      <div id="wrappedContent" style="display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:24px;"></div>
     </div>
   </div>
 
@@ -237,6 +249,18 @@ if(d&&d.v===1&&Array.isArray(d.txns)&&d.txns.length){
 
     <div class="sec"><span>Behavior insights</span></div>
     <div class="insight-grid" id="insightGrid"></div>
+
+    <div class="sec"><span>Power Analytics</span></div>
+    <div class="insight-grid" id="powerAnalyticsGrid"></div>
+    
+    <div class="sec"><span>Merchant Deep-Dive</span></div>
+    <div class="insight-grid" id="merchantAnalyticsGrid"></div>
+    
+    <div class="sec"><span>Future Forecasting (Statistically Driven)</span></div>
+    <div class="insight-grid" id="forecastingGrid"></div>
+    
+    <div class="sec"><span>Category Intelligence</span></div>
+    <div class="insight-grid" id="categoryAnalyticsGrid"></div>
 
     <div class="sec"><span>Anomaly detection</span></div>
     <div id="anomalyList"></div>

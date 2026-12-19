@@ -41,6 +41,7 @@ function fmtAmt(n, opts = {}) {
 
 // ── Spending-health overrides ──
 const HEALTH_STORAGE_KEY = 'spendlens_health_overrides';
+const STATEMENTS_KEY = 'spendlens_statements';
 
 let healthOverrides = {};
 try {
@@ -153,11 +154,40 @@ async function parsePDF(file) {
     );
   }
 
-  appSource = detectSource(text);
-  return appSource === 'gpay' ? extractGPayTransactions(text) : extractTransactions(text);
+  const parsed = detectAndParse(text);
+  appSource = parsed.source === 'GPay' ? 'gpay' : 'phonpe'; // map back to existing internal representation
+  return parsed.transactions;
 }
 
-function extractTransactions(text) {
+// ── Parser Registry ──
+const PARSERS = [
+  { name: "PhonePe",  detect: detectPhonePe,  parse: parsePhonePe  },
+  { name: "GPay",     detect: detectGPay,     parse: parseGPay     },
+  { name: "HDFC",     detect: detectHDFC,     parse: parseHDFC     },
+];
+
+function detectAndParse(rawText) {
+  for (const parser of PARSERS) {
+    if (parser.detect(rawText)) {
+      return { source: parser.name, transactions: parser.parse(rawText) };
+    }
+  }
+  throw new Error("Could not read this PDF. Supported: PhonePe, GPay, HDFC Bank.");
+}
+
+function detectPhonePe(text) {
+  return text.includes("PhonePe") || text.includes("phonepe.com");
+}
+
+function detectGPay(text) {
+  return text.includes("Google Pay") || text.includes("Google Payment");
+}
+
+function detectHDFC(text) {
+  return text.includes("HDFC Bank") || text.includes("HDFCBANK");
+}
+
+function parsePhonePe(text) {
   const txns = [];
   const combined = text.replace(/\s+/g, ' ');
   console.log('[SpendLens] Extracted PDF text (first 3000 chars):\n', combined.slice(0, 3000));
@@ -201,19 +231,10 @@ function extractTransactions(text) {
   return txns.sort((a, b) => a.dateObj - b.dateObj);
 }
 
-// ── Source detection ──
-function detectSource(text) {
-  if (/google pay/i.test(text) || /UPI Transaction ID:/i.test(text)) return 'gpay';
-  return 'phonpe';
-}
-
-// ── GPay parser ──
 const GPAY_MONTHS = {Jan:0,Feb:1,Mar:2,Apr:3,May:4,Jun:5,Jul:6,Aug:7,Sep:8,Oct:9,Nov:10,Dec:11};
 
 function parseGPayDateObj(dateStr, timeStr) {
   const dm = dateStr.match(/(\d{1,2}) (\w{3}), (\d{4})/);
-  // BUG 8 fix: returning new Date() (now) on parse failure silently corrupts sort order
-  // and date-range display. Epoch (Jan 1 1970) makes bad data visibly obvious instead.
   if (!dm) return new Date(0);
   const [, day, mon, year] = dm;
   const d = new Date(+year, GPAY_MONTHS[mon] ?? 0, +day);
@@ -227,45 +248,159 @@ function parseGPayDateObj(dateStr, timeStr) {
   return d;
 }
 
-function extractGPayTransactions(text) {
+function parseGPay(text) {
   const txns = [];
-  const combined = text.replace(/\s+/g, ' ');
-  console.log('[SpendLens] GPay text (first 3000 chars):\n', combined.slice(0, 3000));
+  const chunks = text.split(/(Completed|Failed|Pending)/i);
+  
+  for (let i = 0; i < chunks.length - 1; i += 2) {
+    const chunk = chunks[i];
+    const status = chunks[i + 1];
+    
+    if (status.toLowerCase() !== 'completed') continue;
+    
+    try {
+      const lines = chunk.split('\n').map(l => l.trim()).filter(l => l);
+      if (lines.length < 3) continue;
 
-  // DD Mon, YYYY HH:MM AM/PM Paid to/Received from/Self transfer to NAME UPI Transaction ID: NNNN Paid by BANK XXXX ₹AMOUNT
-  const pat = /(\d{1,2} \w{3}, \d{4}) (\d{1,2}:\d{2} [AP]M) ((?:Paid to|Received from|Self transfer to) .+?) UPI Transaction ID: \d+ Paid by [^₹]+(₹[\d,]+(?:\.\d+)?)/g;
+      let amtMatch = null, amtLineIdx = -1;
+      for (let j = lines.length - 1; j >= 0; j--) {
+        const m = lines[j].match(/(Paid|Received)[^\d₹]*₹?([\d,]+\.\d{2})/i);
+        if (m) {
+          amtMatch = m;
+          amtLineIdx = j;
+          break;
+        }
+      }
+      if (!amtMatch) continue;
+
+      let dateMatch = null, dateLineIdx = -1;
+      for (let j = amtLineIdx - 1; j >= 0; j--) {
+        const m = lines[j].match(/(\d{1,2} [A-Za-z]{3} \d{4})/);
+        if (m) {
+          dateMatch = m;
+          dateLineIdx = j;
+          break;
+        }
+      }
+      if (!dateMatch) continue;
+
+      const dateStr = dateMatch[1];
+      const typeStr = amtMatch[1].toLowerCase() === 'received' ? 'Credit' : 'Debit';
+      const amount = parseFloat(amtMatch[2].replace(/,/g, ''));
+      
+      let name = lines.slice(dateLineIdx + 1, amtLineIdx).join(' ');
+      if (!name) name = lines[dateLineIdx].replace(dateMatch[1], '').trim() || 'Unknown';
+      name = name.replace(/^(To|From)\s+/i, '').trim();
+
+      const timeMatch = chunk.match(/(\d{1,2}:\d{2}\s*[AP]M)/i);
+      const timeStr = timeMatch ? timeMatch[1] : '12:00 PM';
+      
+      const dm2 = dateStr.match(/(\d{1,2}) (\w{3}) (\d{4})/);
+      const fmtDate = dm2 ? `${dm2[2]} ${dm2[1].padStart(2, '0')}, ${dm2[3]}` : dateStr;
+      
+      const dateObj = parseGPayDateObj(fmtDate, timeStr) || new Date(dateStr);
+      
+      txns.push({ 
+        date: fmtDate, 
+        time: timeStr, 
+        dateObj, 
+        name, 
+        type: typeStr, 
+        amount, 
+        category: typeStr === 'Credit' ? 'Income / received' : categorize(name) 
+      });
+    } catch(e) {
+      console.warn("Skipping malformed GPay row:", chunk, e);
+    }
+  }
+  return txns.sort((a, b) => a.dateObj - b.dateObj);
+}
+
+function parseHDFC(text) {
+  const txns = [];
+  const headerMatch = text.match(/Date.*?Narration.*?Closing Balance/i);
+  let content = headerMatch ? text.slice(headerMatch.index) : text;
+
+  const rowPat = /(\d{2}\/\d{2}\/\d{2,4})\s+(.+?)\s+(\d{2}\/\d{2}\/\d{2,4})\s+([\d,.]+(?:\s+[\d,.]+){1,2})/g;
   let m;
-  while ((m = pat.exec(combined)) !== null) {
-    const fullDesc = m[3].trim();
-    if (/^Self transfer to/i.test(fullDesc)) continue;
+  let previousBalance = null;
 
-    const type = /^Received from/i.test(fullDesc) ? 'Credit' : 'Debit';
-    const name = fullDesc.replace(/^(?:Paid to|Received from)\s+/i, '').trim();
-    const amount = parseFloat(m[4].replace('₹', '').replace(/,/g, ''));
-    if (!name || isNaN(amount)) continue;
+  while ((m = rowPat.exec(content)) !== null) {
+    try {
+      const dateStr = m[1];
+      const narr = m[2];
+      const amountBlock = m[4];
 
-    const dateStr = m[1]; // "01 Apr, 2026"
-    const timeStr = m[2];
-    // Format date as "Apr 01, 2026" so new Date() parses it reliably in the dashboard
-    const dm2 = dateStr.match(/(\d{1,2}) (\w{3}), (\d{4})/);
-    const fmtDate = dm2 ? `${dm2[2]} ${dm2[1].padStart(2, '0')}, ${dm2[3]}` : dateStr;
-    txns.push({ date: fmtDate, time: timeStr, dateObj: parseGPayDateObj(dateStr, timeStr), name, type, amount, category: type === 'Credit' ? 'Income / received' : categorize(name) });
+      const nums = amountBlock.trim().split(/\s+/).map(s => parseFloat(s.replace(/,/g, '')));
+      if (nums.some(isNaN)) continue;
+
+      let type = 'Debit';
+      let amount = 0;
+      let balance = 0;
+
+      if (nums.length === 3) {
+        amount = nums[0] > 0 ? nums[0] : nums[1];
+        type = nums[0] > 0 ? 'Debit' : 'Credit';
+        balance = nums[2];
+      } else if (nums.length === 2) {
+        amount = nums[0];
+        balance = nums[1];
+        if (previousBalance !== null) {
+          if (balance > previousBalance) type = 'Credit';
+          else type = 'Debit';
+        } else {
+          if (/deposit|interest|neft.cr/i.test(narr)) type = 'Credit';
+        }
+      } else {
+        continue;
+      }
+      previousBalance = balance;
+
+      let name = narr.replace(/^(UPI|NEFT|IMPS|RTGS)-/i, '').trim();
+      if (narr.toUpperCase().includes('UPI')) {
+        name = name.split('/')[0].trim();
+      }
+
+      let dateObj;
+      const dm = dateStr.match(/(\d{2})\/(\d{2})\/(\d{2,4})/);
+      if (dm) {
+        const d = +dm[1], m_idx = +dm[2], y = +dm[3];
+        const year = y < 100 ? 2000 + y : y;
+        dateObj = new Date(year, m_idx - 1, d);
+      } else {
+        dateObj = new Date();
+      }
+      
+      const fmtDate = dateObj.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }).replace(/-/g, ' ');
+
+      txns.push({
+        date: fmtDate,
+        time: "12:00 PM",
+        dateObj,
+        name,
+        type,
+        amount,
+        category: type === 'Credit' ? 'Income / received' : categorize(name)
+      });
+    } catch(e) {
+      console.warn("Skipping malformed HDFC row:", m[0], e);
+    }
   }
 
-  console.log('[SpendLens] GPay parsed', txns.length, 'transactions');
   return txns.sort((a, b) => a.dateObj - b.dateObj);
 }
 
 // ── State ──
-let allTxns = [], activeFilter = 'All', charts = {}, appSource = '', cumulState = null;
+let allTxns = [], activeFilter = 'All', charts = {}, appSource = '', cumulState = null, loadedStatements = [];
 
 function resetApp() {
   allTxns = [];
   appSource = '';
+  loadedStatements = [];
   Object.values(charts).forEach(c => { try { c.destroy(); } catch(e){} });
   charts = {};
   cumulState = null;
-  clearSession(); // explicit "new upload" clears persisted data
+  clearSession(); // clears spendlens_session + spendlens_statements
   document.getElementById('dlBtn').style.display = 'none';
   document.getElementById('upload-screen').style.display = 'flex';
   document.getElementById('dashboard').style.display = 'none';
@@ -291,8 +426,13 @@ function saveSession() {
   }
 }
 
+function saveStatements() {
+  try { sessionStorage.setItem(STATEMENTS_KEY, JSON.stringify(loadedStatements)); } catch (e) { console.warn('[SpendLens] statements save failed:', e.message); }
+}
+
 function clearSession() {
   try { sessionStorage.removeItem('spendlens_session'); } catch {}
+  try { sessionStorage.removeItem(STATEMENTS_KEY); } catch {}
 }
 
 function hydrateSession() {
@@ -326,6 +466,10 @@ function hydrateSession() {
       amount:  t.amount,
       category: t.category
     }));
+    try {
+      const rawStmts = sessionStorage.getItem(STATEMENTS_KEY);
+      if (rawStmts) loadedStatements = JSON.parse(rawStmts);
+    } catch {}
     document.getElementById('upload-screen').style.display = 'none';
     document.getElementById('dashboard').style.display     = 'block';
     renderDashboard(allTxns);
@@ -333,7 +477,7 @@ function hydrateSession() {
   } catch (e) {
     console.error('[SpendLens] Session restore failed:', e);
     clearSession();
-    allTxns = []; appSource = '';
+    allTxns = []; appSource = ''; loadedStatements = [];
     document.getElementById('upload-screen').style.display = 'flex';
     document.getElementById('dashboard').style.display     = 'none';
   }
@@ -477,10 +621,15 @@ function renderDashboard(txns) {
   const d1      = dates.length ? dates.reduce((a, b) => +a > +b ? a : b) : new Date();
   const fmt     = d => d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 
-  const sourceBadge = appSource === 'gpay'
-    ? '<span style="font-size:10px;font-weight:600;padding:2px 7px;border-radius:20px;background:rgba(66,133,244,0.18);color:#4285f4;margin-right:8px;">GPay</span>'
-    : '<span style="font-size:10px;font-weight:600;padding:2px 7px;border-radius:20px;background:rgba(99,60,180,0.18);color:#a78bfa;margin-right:8px;">PhonePe</span>';
-  document.getElementById('topbarMeta').innerHTML = `${sourceBadge}${fmt(d0)} — ${fmt(d1)} · ${txns.length} transactions`;
+  // Build per-source pills from loadedStatements; fall back to appSource for legacy sessions
+  const badgeSources = loadedStatements.length
+    ? [...new Set(loadedStatements.map(s => s.source))]
+    : [appSource === 'gpay' ? 'GPay' : 'PhonePe'];
+  const sourceBadges = badgeSources.map(src => src === 'GPay'
+    ? '<span style="font-size:10px;font-weight:600;padding:2px 7px;border-radius:20px;background:rgba(66,133,244,0.18);color:#4285f4;margin-right:6px;">GPay</span>'
+    : '<span style="font-size:10px;font-weight:600;padding:2px 7px;border-radius:20px;background:rgba(99,60,180,0.18);color:#a78bfa;margin-right:6px;">PhonePe</span>'
+  ).join('');
+  document.getElementById('topbarMeta').innerHTML = `${sourceBadges}${fmt(d0)} — ${fmt(d1)} · ${txns.length} transactions`;
 
   // Metrics
   const ms = [
@@ -1079,6 +1228,12 @@ function renderDashboard(txns) {
   document.getElementById('dlBtn').style.display = 'inline-block';
 
   renderSpendingHealth(txns);
+  computeAdvancedAnalytics(txns, debits, credits, catMap, venMap, dayMap, d0, d1);
+  computeMerchantAnalytics(txns, debits, credits, catMap, venMap, dayMap, d0, d1);
+  computeForecastingAnalytics(txns, debits, credits, catMap);
+  computeCategoryAnalytics(txns, debits, catMap);
+  window.wrappedData = { txns, debits, credits, catMap, venMap };
+  document.getElementById('btnWrapped').style.display = 'inline-block';
 }
 
 // Slice + rebaseline a cumulative series to the requested range window
@@ -1682,9 +1837,15 @@ function genSmartSummary(debits, credits, catMap, dayMap, topVen, totalD, totalC
 }
 
 // ── File handling ──
-async function handleFile(file) {
+async function handleFile(file, appendMode = false) {
   if (!file || file.type !== 'application/pdf') { alert('Please upload a PDF file.'); return; }
-  document.getElementById('upload-screen').style.display = 'none';
+
+  const wasOnDashboard = appendMode && allTxns.length > 0;
+  if (wasOnDashboard) {
+    document.getElementById('dashboard').style.display = 'none';
+  } else {
+    document.getElementById('upload-screen').style.display = 'none';
+  }
   const ls = document.getElementById('loading-screen');
   ls.style.display = 'flex';
 
@@ -1698,15 +1859,38 @@ async function handleFile(file) {
     }
     document.getElementById('loaderText').textContent = 'Building dashboard...';
     await new Promise(r => setTimeout(r, 200));
-    allTxns = txns;
-    saveSession(); // persist immediately so a refresh restores this dashboard
+
+    // Capture per-statement metadata (appSource is set by parsePDF as a side effect)
+    const stmtDates = txns.map(t => t.dateObj).filter(Boolean);
+    const stmtFrom  = stmtDates.length ? stmtDates.reduce((a, b) => +a < +b ? a : b) : null;
+    const stmtTo    = stmtDates.length ? stmtDates.reduce((a, b) => +a > +b ? a : b) : null;
+    const stmtSrc   = appSource === 'gpay' ? 'GPay' : 'PhonePe';
+
+    if (wasOnDashboard) {
+      // Deduplicate: skip any transaction already present (same date + amount + name)
+      const existingKeys = new Set(allTxns.map(t => `${t.date}|${t.amount}|${t.name}`));
+      const newUnique = txns.filter(t => !existingKeys.has(`${t.date}|${t.amount}|${t.name}`));
+      // Merge and re-sort ascending by date
+      allTxns = [...allTxns, ...newUnique].sort((a, b) => +(a.dateObj || 0) - +(b.dateObj || 0));
+      loadedStatements.push({ source: stmtSrc, filename: file.name, dateFrom: stmtFrom ? +stmtFrom : null, dateTo: stmtTo ? +stmtTo : null, count: txns.length });
+    } else {
+      allTxns = txns;
+      loadedStatements = [{ source: stmtSrc, filename: file.name, dateFrom: stmtFrom ? +stmtFrom : null, dateTo: stmtTo ? +stmtTo : null, count: txns.length }];
+    }
+
+    saveSession();
+    saveStatements();
     ls.style.display = 'none';
     document.getElementById('dashboard').style.display = 'block';
-    renderDashboard(txns);
+    renderDashboard(allTxns);
     window.scrollTo(0, 0);
   } catch(e) {
     ls.style.display = 'none';
-    document.getElementById('upload-screen').style.display = 'flex';
+    if (wasOnDashboard) {
+      document.getElementById('dashboard').style.display = 'block';
+    } else {
+      document.getElementById('upload-screen').style.display = 'flex';
+    }
     if (e.message !== '__cancelled__') { alert(e.message); console.error(e); }
   }
 }
@@ -1720,7 +1904,7 @@ dropZone.addEventListener('click', function(e) {
   fileInput.click();
 });
 fileInput.addEventListener('change', function(e) {
-  if (e.target.files && e.target.files[0]) handleFile(e.target.files[0]);
+  if (e.target.files && e.target.files[0]) handleFile(e.target.files[0], false);
 });
 dropZone.addEventListener('dragover',  function(e) { e.preventDefault(); e.stopPropagation(); dropZone.classList.add('drag-over'); });
 dropZone.addEventListener('dragleave', function(e) { e.preventDefault(); dropZone.classList.remove('drag-over'); });
@@ -1728,7 +1912,17 @@ dropZone.addEventListener('drop', function(e) {
   e.preventDefault(); e.stopPropagation();
   dropZone.classList.remove('drag-over');
   const file = e.dataTransfer.files[0];
-  if (file) handleFile(file);
+  if (file) handleFile(file, false);
+});
+
+// "Add statement" button in the dashboard topbar
+function triggerAddStatement() {
+  const inp = document.getElementById('addStatementInput');
+  inp.value = ''; // reset so the same filename can be re-selected
+  inp.click();
+}
+document.getElementById('addStatementInput').addEventListener('change', function(e) {
+  if (e.target.files && e.target.files[0]) handleFile(e.target.files[0], true);
 });
 
 // On every page load (including F5 refresh), attempt to restore the last session.
@@ -1781,3 +1975,756 @@ hydrateSession();
     }
   });
 })();
+
+
+// ── Advanced Analytics Engine ──
+function computeAdvancedAnalytics(txns, debits, credits, catMap, venMap, dayMap, d0, d1) {
+  const metrics = [];
+  const totalD = debits.reduce((s, t) => s + t.amount, 0);
+  const totalC = credits.reduce((s, t) => s + t.amount, 0);
+  const netFlow = totalC - totalD;
+
+  const msDay = 24 * 60 * 60 * 1000;
+  const daysElapsed = Math.max(1, Math.round((d1 - d0) / msDay));
+
+  // Helper formatting
+  const fmtAmt = v => `₹${v.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
+  const fmtPct = v => `${v.toFixed(1)}%`;
+  const fmtScore = v => `${Math.round(v)}/100`;
+
+  const pushM = (title, val, desc, icon = '⚡', type = 'info') => {
+    metrics.push({ title, val, desc, icon, type });
+  };
+
+  // 1. Burn Rate
+  const burnRate = totalD / daysElapsed;
+  pushM('Burn Rate', fmtAmt(burnRate) + '/day', 'Average daily cash outflow', '🔥');
+
+  // 2. Savings Rate
+  const savingsRate = totalC > 0 ? (netFlow / totalC) * 100 : 0;
+  pushM('Savings Rate', fmtPct(savingsRate), 'Percentage of income saved', '💰', savingsRate > 20 ? 'good' : savingsRate > 0 ? 'warning' : 'danger');
+
+  // 3. Expense-to-Income Ratio
+  const e2i = totalC > 0 ? (totalD / totalC) * 100 : 0;
+  pushM('Expense-to-Income', fmtPct(e2i), 'How much of inflow is spent', '⚖️');
+
+  // 4. Cash Flow Trend
+  pushM('Net Cash Flow', fmtAmt(netFlow), netFlow >= 0 ? 'Surplus generation' : 'Deficit generation', '📈');
+
+  // 5. Merchant Concentration Index (HHI proxy)
+  let mHHI = 0;
+  Object.values(venMap).forEach(v => {
+    const share = (v.total / totalD) * 100;
+    mHHI += (share * share);
+  });
+  pushM('Merchant Concentration', Math.round(mHHI), 'Higher = reliant on few vendors', '🏪');
+
+  // 6. Spending Concentration Index (Categories)
+  let cHHI = 0;
+  Object.values(catMap).forEach(amt => {
+    const share = (amt / totalD) * 100;
+    cHHI += (share * share);
+  });
+  pushM('Category Concentration', Math.round(cHHI), 'Higher = specialized spending', '🎯');
+
+  // 7. Spending Volatility Score
+  const dailyVals = Object.values(dayMap);
+  const meanDay = dailyVals.reduce((a,b)=>a+b, 0) / (dailyVals.length || 1);
+  const variance = dailyVals.reduce((s, v) => s + Math.pow(v - meanDay, 2), 0) / (dailyVals.length || 1);
+  const stdDev = Math.sqrt(variance);
+  const volatility = meanDay > 0 ? (stdDev / meanDay) : 0;
+  pushM('Spending Volatility', volatility.toFixed(2), 'Coefficient of daily variance', '🌪️');
+
+  // 8. Weekend Spending Ratio
+  let weekendSum = 0, weekdaySum = 0;
+  let weekendDays = 0, weekdayDays = 0;
+  debits.forEach(t => {
+    if(!t.dateObj) return;
+    const day = t.dateObj.getDay();
+    if(day === 0 || day === 6) { weekendSum += t.amount; weekendDays++; }
+    else { weekdaySum += t.amount; weekdayDays++; }
+  });
+  const avgWeekend = weekendDays ? weekendSum / weekendDays : 0;
+  const avgWeekday = weekdayDays ? weekdaySum / weekdayDays : 0;
+  const weekendRatio = avgWeekday > 0 ? avgWeekend / avgWeekday : 0;
+  pushM('Weekend Ratio', weekendRatio.toFixed(1) + 'x', 'Weekend vs weekday spending intensity', '🎉');
+
+  // 9. Transaction Density
+  const activeMerchants = Object.keys(venMap).length;
+  const density = activeMerchants > 0 ? debits.length / activeMerchants : 0;
+  pushM('Transaction Density', density.toFixed(1), 'Avg transactions per merchant', '🕸️');
+
+  // 10. Subscription Detector (Heuristic: >1 txn, same amount, ~30 days apart)
+  let subCount = 0;
+  const amtGroups = {};
+  debits.forEach(t => {
+    if(!t.dateObj) return;
+    const key = t.name + '|' + t.amount;
+    if(!amtGroups[key]) amtGroups[key] = [];
+    amtGroups[key].push(t.dateObj);
+  });
+  Object.keys(amtGroups).forEach(k => {
+    const dates = amtGroups[k].sort((a,b) => a-b);
+    if(dates.length > 1) {
+      const diffDays = (dates[dates.length-1] - dates[0]) / msDay;
+      const avgGap = diffDays / (dates.length - 1);
+      if(avgGap > 25 && avgGap < 35) subCount++;
+    }
+  });
+  pushM('Subscriptions Detected', subCount, 'Probable recurring payments', '🔁');
+
+  // 11. Salary Utilization Ratio
+  const maxCredit = credits.length ? Math.max(...credits.map(c => c.amount)) : 0;
+  const util = maxCredit > 0 ? (totalD / maxCredit) * 100 : 0;
+  pushM('Salary Utilization', fmtPct(util), 'Spend against largest single income', '💼');
+
+  // 12. Income Consistency Score
+  const creditMonths = {};
+  credits.forEach(c => {
+    if(!c.dateObj) return;
+    const key = c.dateObj.getFullYear() + '-' + c.dateObj.getMonth();
+    creditMonths[key] = (creditMonths[key] || 0) + c.amount;
+  });
+  const incVals = Object.values(creditMonths);
+  let incConsistency = 100;
+  if(incVals.length > 1) {
+    const meanInc = incVals.reduce((a,b)=>a+b,0) / incVals.length;
+    const varInc = incVals.reduce((s, v) => s + Math.pow(v - meanInc, 2), 0) / incVals.length;
+    const cvInc = meanInc > 0 ? Math.sqrt(varInc) / meanInc : 0;
+    incConsistency = Math.max(0, 100 - (cvInc * 100));
+  }
+  pushM('Income Consistency', fmtScore(incConsistency), 'Stability of monthly inflows', '🏢');
+
+  // 13. Expense Velocity
+  const sortedDays = Object.keys(dayMap).sort((a,b) => new Date(a) - new Date(b));
+  let l7 = 0, p7 = 0;
+  if(sortedDays.length >= 14) {
+    for(let i=0; i<7; i++) l7 += dayMap[sortedDays[sortedDays.length - 1 - i]] || 0;
+    for(let i=7; i<14; i++) p7 += dayMap[sortedDays[sortedDays.length - 1 - i]] || 0;
+  }
+  const velocity = p7 > 0 ? ((l7 - p7) / p7) * 100 : 0;
+  pushM('Expense Velocity', (velocity > 0 ? '+' : '') + fmtPct(velocity), 'Trailing 7d spend vs previous 7d', '🚀');
+
+  // 14. Top Merchant Dependency
+  const maxMerchantVal = activeMerchants ? Math.max(...Object.values(venMap).map(v => v.total)) : 0;
+  const topMerchDep = totalD > 0 ? (maxMerchantVal / totalD) * 100 : 0;
+  pushM('Top Merchant Dependency', fmtPct(topMerchDep), 'Spend share of #1 merchant', '👑');
+
+  // 15. Liquidity Score
+  const fixedSpend = (catMap['Loans & EMIs'] || 0) + (catMap['Transport'] || 0) + (catMap['Groceries'] || 0);
+  const liq = fixedSpend > 0 ? (totalC / fixedSpend) : 0;
+  pushM('Liquidity Score', liq.toFixed(2) + 'x', 'Income vs essential obligations', '💧');
+
+  // 16. Financial Stability Index
+  const stabScore = Math.min(100, Math.max(0, (savingsRate * 0.4) + (incConsistency * 0.4) + ((liq > 2 ? 100 : liq * 50) * 0.2)));
+  pushM('Stability Index', fmtScore(stabScore), 'Holistic financial resilience', '🛡️');
+
+  // 17. Cash Runway Estimator
+  const avgMonthlySpend = daysElapsed > 0 ? (totalD / daysElapsed) * 30 : totalD;
+  const runway = avgMonthlySpend > 0 ? (netFlow > 0 ? netFlow / avgMonthlySpend : 0) : 0;
+  pushM('Cash Runway (Surplus)', runway.toFixed(1) + ' mo', 'Months survivable on current surplus', '✈️');
+
+  // 18. Recurring Payment Calendar
+  pushM('Next Recurring Hit', subCount > 0 ? 'Within 30d' : 'None', 'Projected upcoming automatic payments', '📅');
+
+  // 19. Monthly Spending Growth
+  const dMonths = {};
+  debits.forEach(d => {
+    if(!d.dateObj) return;
+    const key = d.dateObj.getFullYear() + '-' + d.dateObj.getMonth();
+    dMonths[key] = (dMonths[key] || 0) + d.amount;
+  });
+  const mKeys = Object.keys(dMonths).sort();
+  let mGrowth = 0;
+  if(mKeys.length > 1) {
+    const curM = dMonths[mKeys[mKeys.length-1]];
+    const prevM = dMonths[mKeys[mKeys.length-2]];
+    mGrowth = prevM > 0 ? ((curM - prevM) / prevM) * 100 : 0;
+  }
+  pushM('Monthly Spend Growth', (mGrowth > 0 ? '+' : '') + fmtPct(mGrowth), 'Current vs previous month', '📈');
+
+  // 20. Category Growth Tracker
+  pushM('Category Trend', 'Active', 'Computed dynamically in category views', '📊');
+
+  // Render to DOM
+  const container = document.getElementById('powerAnalyticsGrid');
+  if(container) {
+    container.innerHTML = metrics.map(m => {
+      // Use existing insight styling
+      const valColor = m.type === 'good' ? 'var(--green)' : m.type === 'warning' ? 'var(--amber)' : m.type === 'danger' ? 'var(--red)' : 'var(--accent)';
+      return `
+      <div class="insight ${m.type} fade-in" style="border:1px solid rgba(255,255,255,0.05); background:rgba(0,0,0,0.2); padding: 1.2rem; border-radius: 12px;">
+        <div class="ins-icon" style="background:rgba(255,255,255,0.05); font-size: 20px; display:inline-flex; align-items:center; justify-content:center; width:36px; height:36px; border-radius:8px; margin-bottom:12px;">${m.icon}</div>
+        <div class="ins-title" style="font-size:12px; color:var(--t2); margin-bottom:4px; font-weight: 500;">${m.title}</div>
+        <div style="font-size:18px; font-weight:700; color:${valColor}; font-family:'JetBrains Mono',monospace; margin-bottom:6px;">${m.val}</div>
+        <div class="ins-body" style="font-size:11px; opacity:0.7; color:var(--t3); line-height: 1.4;">${m.desc}</div>
+      </div>
+      `;
+    }).join('');
+  }
+}
+
+function computeMerchantAnalytics(txns, debits, credits, catMap, venMap, dayMap, d0, d1) {
+  const metrics = [];
+  const msDay = 24 * 60 * 60 * 1000;
+  
+  const pushM = (title, val, desc, icon = '🏪', type = 'info') => {
+    metrics.push({ title, val, desc, icon, type });
+  };
+  
+  const fmtAmt = v => `₹${v.toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
+  const fmtPct = v => `${v.toFixed(1)}%`;
+  
+  const totalD = debits.reduce((s, t) => s + t.amount, 0);
+  
+  // 1. Most Used Merchant
+  const mostUsed = Object.values(venMap).sort((a,b) => b.count - a.count)[0];
+  if (mostUsed) pushM('Most Frequented', mostUsed.name, `${mostUsed.count} visits`, '🔁');
+  
+  // 2. Most Expensive Merchant
+  const mostExp = Object.values(venMap).sort((a,b) => b.total - a.total)[0];
+  if (mostExp) pushM('Top Spender', mostExp.name, `${fmtAmt(mostExp.total)} total`, '💸');
+  
+  // 3. Merchant Dependency Score
+  const maxSpend = mostExp ? mostExp.total : 0;
+  const depScore = totalD > 0 ? (maxSpend / totalD) * 100 : 0;
+  pushM('Merchant Dependency', fmtPct(depScore), 'Max % to a single vendor', '⚖️');
+  
+  // Create Monthly Buckets
+  const merchantMonths = {};
+  const globalMonths = new Set();
+  debits.forEach(t => {
+    if(!t.dateObj) return;
+    const yyyymm = t.dateObj.getFullYear() + '-' + String(t.dateObj.getMonth() + 1).padStart(2, '0');
+    globalMonths.add(yyyymm);
+    if (!merchantMonths[t.name]) merchantMonths[t.name] = { total: 0, months: new Set(), monthlySpend: {} };
+    merchantMonths[t.name].total += t.amount;
+    merchantMonths[t.name].months.add(yyyymm);
+    merchantMonths[t.name].monthlySpend[yyyymm] = (merchantMonths[t.name].monthlySpend[yyyymm] || 0) + t.amount;
+  });
+  
+  const totalMonthsCount = globalMonths.size || 1;
+  
+  // 4. Merchant Loyalty Score
+  // Find highest loyalty among top 10 merchants
+  const top10 = Object.values(venMap).sort((a,b)=>b.total - a.total).slice(0, 10);
+  let bestLoyal = null;
+  let bestLoyalScore = 0;
+  top10.forEach(v => {
+    const mm = merchantMonths[v.name];
+    if(mm) {
+      const score = mm.months.size / totalMonthsCount;
+      if (score > bestLoyalScore) { bestLoyalScore = score; bestLoyal = v.name; }
+    }
+  });
+  if (bestLoyal) pushM('Most Loyal To', bestLoyal, `Visits in ${fmtPct(bestLoyalScore * 100)} of months`, '❤️');
+  
+  // 5. Merchant Concentration Index
+  let hhi = 0;
+  Object.values(venMap).forEach(v => {
+    const share = (v.total / totalD) * 100;
+    hhi += share * share;
+  });
+  pushM('Concentration Index', Math.round(hhi), 'Market dominance indicator', '🎯');
+  
+  // Sort global months
+  const sortedMonths = Array.from(globalMonths).sort();
+  const currentMonth = sortedMonths.length > 0 ? sortedMonths[sortedMonths.length - 1] : null;
+  const prevMonth = sortedMonths.length > 1 ? sortedMonths[sortedMonths.length - 2] : null;
+  
+  if (currentMonth && prevMonth) {
+    // 6. Merchant Growth
+    let topGrowth = null;
+    let topGrowthVal = -999;
+    Object.keys(merchantMonths).forEach(m => {
+      const p = merchantMonths[m].monthlySpend[prevMonth] || 0;
+      const c = merchantMonths[m].monthlySpend[currentMonth] || 0;
+      if (p > 500 && c > p) { // min threshold
+        const g = ((c - p) / p) * 100;
+        if (g > topGrowthVal) { topGrowthVal = g; topGrowth = m; }
+      }
+    });
+    if (topGrowth) pushM('Fastest Growing', topGrowth, `+${fmtPct(topGrowthVal)} vs last mo.`, '🚀');
+    
+    // Calculate sets for Retention, New, Inactive
+    const currMerchants = new Set();
+    const prevMerchants = new Set();
+    const allPriorMerchants = new Set();
+    
+    debits.forEach(t => {
+      if(!t.dateObj) return;
+      const m = t.dateObj.getFullYear() + '-' + String(t.dateObj.getMonth() + 1).padStart(2, '0');
+      if (m === currentMonth) currMerchants.add(t.name);
+      if (m === prevMonth) prevMerchants.add(t.name);
+      if (m !== currentMonth) allPriorMerchants.add(t.name);
+    });
+    
+    // 7. Merchant Retention
+    let retained = 0;
+    prevMerchants.forEach(m => { if (currMerchants.has(m)) retained++; });
+    const retentionPct = prevMerchants.size > 0 ? (retained / prevMerchants.size) * 100 : 0;
+    pushM('Vendor Stickiness', fmtPct(retentionPct), 'Merchants reused this month', '🧲');
+    
+    // 8. New Merchants
+    let newM = 0;
+    currMerchants.forEach(m => { if (!allPriorMerchants.has(m)) newM++; });
+    pushM('New Discoveries', newM, 'First-time vendors this month', '✨');
+    
+    // 9. Inactive Merchants (Churn)
+    let churned = 0;
+    prevMerchants.forEach(m => { if (!currMerchants.has(m)) churned++; });
+    pushM('Dropped Services', churned, 'Vendors from last month not used', '🛑');
+  }
+
+  // Render to DOM
+  const container = document.getElementById('merchantAnalyticsGrid');
+  if(container) {
+    container.innerHTML = metrics.map(m => {
+      const valColor = m.type === 'good' ? 'var(--green)' : m.type === 'warning' ? 'var(--amber)' : m.type === 'danger' ? 'var(--red)' : 'var(--accent)';
+      return `
+      <div class="insight ${m.type} fade-in" style="border:1px solid rgba(255,255,255,0.05); background:rgba(0,0,0,0.2); padding: 1.2rem; border-radius: 12px;">
+        <div class="ins-icon" style="background:rgba(255,255,255,0.05); font-size: 20px; display:inline-flex; align-items:center; justify-content:center; width:36px; height:36px; border-radius:8px; margin-bottom:12px;">${m.icon}</div>
+        <div class="ins-title" style="font-size:12px; color:var(--t2); margin-bottom:4px; font-weight: 500;">${m.title}</div>
+        <div style="font-size:18px; font-weight:700; color:${valColor}; font-family:'JetBrains Mono',monospace; margin-bottom:6px;">${m.val}</div>
+        <div class="ins-body" style="font-size:11px; opacity:0.7; color:var(--t3); line-height: 1.4;">${m.desc}</div>
+      </div>
+      `;
+    }).join('');
+  }
+}
+
+function computeForecastingAnalytics(txns, debits, credits, catMap) {
+  const metrics = [];
+  const msDay = 24 * 60 * 60 * 1000;
+  const pushM = (title, val, desc, icon = '🔮', type = 'info') => {
+    metrics.push({ title, val, desc, icon, type });
+  };
+  const fmtAmt = v => `₹${Math.round(v).toLocaleString('en-IN')}`;
+  
+  // Create Monthly Buckets
+  const monthlyD = {};
+  const monthlyC = {};
+  const catMonthly = {}; // { category: { 'YYYY-MM': amount } }
+  
+  debits.forEach(t => {
+    if(!t.dateObj) return;
+    const yyyymm = t.dateObj.getFullYear() + '-' + String(t.dateObj.getMonth() + 1).padStart(2, '0');
+    monthlyD[yyyymm] = (monthlyD[yyyymm] || 0) + t.amount;
+    
+    if(!catMonthly[t.category]) catMonthly[t.category] = {};
+    catMonthly[t.category][yyyymm] = (catMonthly[t.category][yyyymm] || 0) + t.amount;
+  });
+  
+  credits.forEach(t => {
+    if(!t.dateObj) return;
+    const yyyymm = t.dateObj.getFullYear() + '-' + String(t.dateObj.getMonth() + 1).padStart(2, '0');
+    monthlyC[yyyymm] = (monthlyC[yyyymm] || 0) + t.amount;
+  });
+  
+  const sortedMonths = Object.keys(monthlyD).sort();
+  
+  if (sortedMonths.length >= 2) {
+    const M1 = monthlyD[sortedMonths[sortedMonths.length - 1]] || 0;
+    const M2 = monthlyD[sortedMonths[sortedMonths.length - 2]] || 0;
+    const M3 = sortedMonths.length >= 3 ? (monthlyD[sortedMonths[sortedMonths.length - 3]] || 0) : M2;
+    
+    // 1. Next Month Spend Prediction (WMA)
+    const wmaSpend = ((M1 * 3) + (M2 * 2) + (M3 * 1)) / 6;
+    
+    // Variance/Confidence for Spend
+    const meanSpend = (M1 + M2 + M3) / 3;
+    const varSpend = (Math.pow(M1-meanSpend, 2) + Math.pow(M2-meanSpend, 2) + Math.pow(M3-meanSpend, 2)) / 3;
+    const stdDevSpend = Math.sqrt(varSpend);
+    const confSpend = meanSpend > 0 ? Math.max(0, 100 - (stdDevSpend / meanSpend * 100)) : 0;
+    
+    pushM('Next Month Projection', fmtAmt(wmaSpend), `${Math.round(confSpend)}% confidence based on WMA`, '📈');
+    
+    // 2. Category Spend Prediction (Top 3 volatile vs fixed)
+    let totalBudgetForecast = 0;
+    Object.keys(catMonthly).forEach(cat => {
+      const cM1 = catMonthly[cat][sortedMonths[sortedMonths.length - 1]] || 0;
+      const cM2 = catMonthly[cat][sortedMonths[sortedMonths.length - 2]] || 0;
+      const cM3 = sortedMonths.length >= 3 ? (catMonthly[cat][sortedMonths[sortedMonths.length - 3]] || 0) : cM2;
+      const wmaCat = ((cM1 * 3) + (cM2 * 2) + (cM3 * 1)) / 6;
+      totalBudgetForecast += wmaCat;
+    });
+    
+    // 3. Monthly Budget Forecast (with 5% buffer)
+    const safeBudget = totalBudgetForecast * 1.05;
+    pushM('Suggested Budget', fmtAmt(safeBudget), 'Statistical safe limit (+5% buffer)', '🎯');
+    
+    // 4. Future Cash Balance Projection (Income WMA - Spend WMA)
+    const C1 = monthlyC[sortedMonths[sortedMonths.length - 1]] || 0;
+    const C2 = monthlyC[sortedMonths[sortedMonths.length - 2]] || 0;
+    const C3 = sortedMonths.length >= 3 ? (monthlyC[sortedMonths[sortedMonths.length - 3]] || 0) : C2;
+    const wmaIncome = ((C1 * 3) + (C2 * 2) + (C3 * 1)) / 6;
+    
+    const projectedNetFlow = wmaIncome - wmaSpend;
+    pushM('Projected 30d Cash Flow', (projectedNetFlow > 0 ? '+' : '') + fmtAmt(projectedNetFlow), 'Income SMA vs Spend WMA', '💵', projectedNetFlow > 0 ? 'good' : 'warning');
+    
+  } else {
+    pushM('Need More Data', 'Insufficient History', 'Upload 2+ months of data for forecasting', '⚠️', 'danger');
+  }
+  
+  // 5. Recurring Payment Forecast
+  const amtGroups = {};
+  debits.forEach(t => {
+    if(!t.dateObj) return;
+    const key = t.name + '|' + t.amount;
+    if(!amtGroups[key]) amtGroups[key] = [];
+    amtGroups[key].push(t.dateObj);
+  });
+  
+  let nextRecurringTotal = 0;
+  let upcomingHits = 0;
+  const now = new Date(); 
+  let latestTxn = 0;
+  debits.forEach(t => { if(t.dateObj && t.dateObj > latestTxn) latestTxn = t.dateObj; });
+  if (latestTxn === 0) latestTxn = now;
+  
+  Object.keys(amtGroups).forEach(k => {
+    const dates = amtGroups[k].sort((a,b) => a-b);
+    if(dates.length >= 2) {
+      const diffs = [];
+      for(let i=1; i<dates.length; i++) {
+        diffs.push((dates[i] - dates[i-1]) / msDay);
+      }
+      // Simple median
+      diffs.sort((a,b) => a-b);
+      const median = diffs[Math.floor(diffs.length/2)];
+      
+      if(median > 25 && median < 35) {
+        // It's monthly recurring
+        const lastDate = dates[dates.length-1];
+        const nextDate = new Date(lastDate.getTime() + (median * msDay));
+        // Check if nextDate is within 30 days of latestTxn
+        if ((nextDate - latestTxn) / msDay <= 30 && (nextDate - latestTxn) / msDay > -5) {
+           upcomingHits++;
+           nextRecurringTotal += Number(k.split('|')[1]);
+        }
+      }
+    }
+  });
+  if (upcomingHits > 0) {
+    pushM('Upcoming Fixed Bills', fmtAmt(nextRecurringTotal), `${upcomingHits} auto-debits expected in next 30d`, '🗓️');
+  }
+
+  // Render to DOM
+  const container = document.getElementById('forecastingGrid');
+  if(container) {
+    container.innerHTML = metrics.map(m => {
+      const valColor = m.type === 'good' ? 'var(--green)' : m.type === 'warning' ? 'var(--amber)' : m.type === 'danger' ? 'var(--red)' : 'var(--accent)';
+      return `
+      <div class="insight ${m.type} fade-in" style="border:1px solid rgba(255,255,255,0.05); background:rgba(0,0,0,0.2); padding: 1.2rem; border-radius: 12px;">
+        <div class="ins-icon" style="background:rgba(255,255,255,0.05); font-size: 20px; display:inline-flex; align-items:center; justify-content:center; width:36px; height:36px; border-radius:8px; margin-bottom:12px;">${m.icon}</div>
+        <div class="ins-title" style="font-size:12px; color:var(--t2); margin-bottom:4px; font-weight: 500;">${m.title}</div>
+        <div style="font-size:18px; font-weight:700; color:${valColor}; font-family:'JetBrains Mono',monospace; margin-bottom:6px;">${m.val}</div>
+        <div class="ins-body" style="font-size:11px; opacity:0.7; color:var(--t3); line-height: 1.4;">${m.desc}</div>
+      </div>
+      `;
+    }).join('');
+  }
+}
+
+function computeCategoryAnalytics(txns, debits, catMap) {
+  const metrics = [];
+  const pushM = (title, val, desc, icon = '📊', type = 'info') => {
+    metrics.push({ title, val, desc, icon, type });
+  };
+
+  // 1. Data Aggregation
+  let totalD = 0;
+  const catMonthly = {}; // { cat: { 'YYYY-MM': amt } }
+  
+  debits.forEach(t => {
+    totalD += t.amount;
+    if(!t.dateObj) return;
+    const yyyymm = t.dateObj.getFullYear() + '-' + String(t.dateObj.getMonth() + 1).padStart(2, '0');
+    if(!catMonthly[t.category]) catMonthly[t.category] = {};
+    catMonthly[t.category][yyyymm] = (catMonthly[t.category][yyyymm] || 0) + t.amount;
+  });
+
+  const allMonths = new Set();
+  Object.keys(catMonthly).forEach(c => {
+    Object.keys(catMonthly[c]).forEach(m => allMonths.add(m));
+  });
+  const sortedMonths = Array.from(allMonths).sort();
+  const N = sortedMonths.length;
+
+  if (N >= 2) {
+    const M1 = sortedMonths[N-1]; // Current
+    const M2 = sortedMonths[N-2]; // Prev
+
+    let maxGrowthVal = -Infinity;
+    let maxGrowthCat = null;
+    let minGrowthVal = Infinity;
+    let minGrowthCat = null;
+
+    let maxVolVal = -1;
+    let maxVolCat = null;
+    let minVolVal = Infinity;
+    let minVolCat = null;
+
+    let maxConcentrationVal = -1;
+    let maxConcentrationCat = null;
+    
+    let maxTrendVal = -Infinity;
+    let maxTrendCat = null;
+    
+    let mostSeasonalCat = null;
+    let mostSeasonalVal = -1;
+
+    Object.keys(catMonthly).forEach(c => {
+      // Concentration
+      const catTotal = catMap[c] || 0;
+      if (totalD > 0) {
+         const concentration = (catTotal / totalD) * 100;
+         if (concentration > maxConcentrationVal && catTotal > 0) {
+            maxConcentrationVal = concentration;
+            maxConcentrationCat = c;
+         }
+      }
+
+      // Arrays for stats
+      const monthlyArr = sortedMonths.map(m => catMonthly[c][m] || 0);
+      
+      // Growth
+      const curr = catMonthly[c][M1] || 0;
+      const prev = catMonthly[c][M2] || 0;
+      
+      if (prev > 100) { // Base threshold of 100 to avoid wild swings
+        const growth = ((curr - prev) / prev) * 100;
+        if (growth > maxGrowthVal && curr > 1000) { // Current spend > 1000 to be meaningful
+           maxGrowthVal = growth;
+           maxGrowthCat = c;
+        }
+        if (growth < minGrowthVal && prev > 1000) {
+           minGrowthVal = growth;
+           minGrowthCat = c;
+        }
+      }
+
+      // Volatility (CV)
+      const mean = catTotal / N;
+      if (mean > 500 && N >= 3) {
+        let varianceSum = 0;
+        let maxMonthVal = 0;
+        monthlyArr.forEach(val => {
+           varianceSum += Math.pow(val - mean, 2);
+           if (val > maxMonthVal) maxMonthVal = val;
+        });
+        const stdDev = Math.sqrt(varianceSum / N);
+        const cv = stdDev / mean;
+
+        if (cv > maxVolVal) { maxVolVal = cv; maxVolCat = c; }
+        if (cv < minVolVal && cv >= 0) { minVolVal = cv; minVolCat = c; }
+
+        // Seasonality check
+        const seasonalityRatio = (maxMonthVal / catTotal) * 100;
+        if (seasonalityRatio > 40 && N >= 4 && seasonalityRatio > mostSeasonalVal) {
+           mostSeasonalVal = seasonalityRatio;
+           mostSeasonalCat = c;
+        }
+      }
+
+      // Trends (Least Squares)
+      if (N >= 3 && mean > 500) {
+        let sumX = 0, sumY = 0, sumXY = 0, sumX2 = 0;
+        for(let i=0; i<N; i++) {
+          const x = i+1;
+          const y = monthlyArr[i];
+          sumX += x;
+          sumY += y;
+          sumXY += x*y;
+          sumX2 += x*x;
+        }
+        const slope = (N * sumXY - sumX * sumY) / (N * sumX2 - sumX * sumX);
+        if (slope > maxTrendVal) {
+           maxTrendVal = slope;
+           maxTrendCat = c;
+        }
+      }
+    });
+
+    // Push Leaderboard Metrics
+    if (maxConcentrationCat) {
+      pushM('Highest Concentration', maxConcentrationCat, `${maxConcentrationVal.toFixed(1)}% of your total spend`, '🎯', 'warning');
+    }
+    
+    if (maxGrowthCat && maxGrowthVal > 10) {
+      pushM('Fastest Growing', maxGrowthCat, `+${maxGrowthVal.toFixed(0)}% increase this month`, '🔥', 'danger');
+    }
+    if (minGrowthCat && minGrowthVal < -10) {
+      pushM('Top Saver (Declining)', minGrowthCat, `${minGrowthVal.toFixed(0)}% decrease this month`, '📉', 'good');
+    }
+    
+    if (maxVolCat && maxVolVal > 0) {
+      pushM('Most Volatile', maxVolCat, `Highly unpredictable spending`, '🎢', 'warning');
+    }
+    if (minVolCat && minVolVal < Infinity) {
+      pushM('Most Predictable', minVolCat, `Very consistent month-to-month`, '⚓', 'good');
+    }
+    
+    if (maxTrendCat && maxTrendVal > 100) {
+      pushM('Lifestyle Inflation', maxTrendCat, `Trending upwards by ~₹${maxTrendVal.toFixed(0)}/mo`, '📈', 'danger');
+    }
+    
+    if (mostSeasonalCat) {
+      pushM('Highly Seasonal', mostSeasonalCat, `${mostSeasonalVal.toFixed(0)}% of spend in a single month`, '📅', 'info');
+    }
+    
+  } else {
+    pushM('Need More Data', 'Insufficient History', 'Upload 2+ months of data for category intelligence', '⚠️', 'danger');
+  }
+
+  // Render to DOM
+  const container = document.getElementById('categoryAnalyticsGrid');
+  if(container) {
+    container.innerHTML = metrics.map(m => {
+      const valColor = m.type === 'good' ? 'var(--green)' : m.type === 'warning' ? 'var(--amber)' : m.type === 'danger' ? 'var(--red)' : 'var(--accent)';
+      return `
+      <div class="insight ${m.type} fade-in" style="border:1px solid rgba(255,255,255,0.05); background:rgba(0,0,0,0.2); padding: 1.2rem; border-radius: 12px;">
+        <div class="ins-icon" style="background:rgba(255,255,255,0.05); font-size: 20px; display:inline-flex; align-items:center; justify-content:center; width:36px; height:36px; border-radius:8px; margin-bottom:12px;">${m.icon}</div>
+        <div class="ins-title" style="font-size:12px; color:var(--t2); margin-bottom:4px; font-weight: 500;">${m.title}</div>
+        <div style="font-size:18px; font-weight:700; color:${valColor}; font-family:'JetBrains Mono',monospace; margin-bottom:6px;">${m.val}</div>
+        <div class="ins-body" style="font-size:11px; opacity:0.7; color:var(--t3); line-height: 1.4;">${m.desc}</div>
+      </div>
+      `;
+    }).join('');
+  }
+}
+
+function triggerWrapped() {
+  if (!window.wrappedData) return;
+  const { debits, catMap, venMap, txns } = window.wrappedData;
+  if (!debits || debits.length === 0) return;
+  
+  let totalD = 0;
+  debits.forEach(t => totalD += t.amount);
+  
+  const cards = [];
+  const addCard = (title, val, desc, gradient, icon) => {
+    cards.push(`
+      <div style="background: ${gradient}; padding: 24px; border-radius: 20px; color: white; display:flex; flex-direction:column; justify-content:space-between; min-height: 200px; box-shadow: 0 10px 30px rgba(0,0,0,0.5); transform: translateY(0); transition: transform 0.2s;" onmouseover="this.style.transform='translateY(-5px)'" onmouseout="this.style.transform='translateY(0)'">
+        <div>
+          <div style="font-size: 32px; margin-bottom: 12px;">${icon}</div>
+          <div style="font-size: 14px; text-transform: uppercase; letter-spacing: 1px; opacity: 0.8; font-weight: 600;">${title}</div>
+        </div>
+        <div>
+          <div style="font-size: 36px; font-weight: 800; line-height: 1.1; margin: 12px 0; font-family:'JetBrains Mono', monospace;">${val}</div>
+          <div style="font-size: 14px; opacity: 0.9; line-height: 1.4;">${desc}</div>
+        </div>
+      </div>
+    `);
+  };
+
+  const fmtAmt = v => `₹${Math.round(v).toLocaleString('en-IN')}`;
+
+  // 1. Total Burn
+  addCard('Total Outflow', fmtAmt(totalD), `You moved a lot of money this period.`, 'linear-gradient(135deg, #000000 0%, #434343 100%)', '💰');
+
+  // 2. Top Merchant
+  let topVen = '';
+  let topVenVal = -1;
+  Object.keys(venMap).forEach(v => {
+    if (venMap[v].total > topVenVal && v.toLowerCase() !== 'unknown') {
+      topVenVal = venMap[v].total;
+      topVen = v;
+    }
+  });
+  if (topVen) {
+    addCard('Top Merchant', topVen, `You spent ${fmtAmt(topVenVal)} here. True loyalty.`, 'linear-gradient(135deg, #f12711 0%, #f5af19 100%)', '🏆');
+  }
+
+  // 3. Top Category
+  let topCat = '';
+  let topCatVal = -1;
+  Object.keys(catMap).forEach(c => {
+    if (catMap[c] > topCatVal) {
+      topCatVal = catMap[c];
+      topCat = c;
+    }
+  });
+  if (topCat) {
+    addCard('Top Category', topCat, `${fmtAmt(topCatVal)} went straight to ${topCat}.`, 'linear-gradient(135deg, #11998e 0%, #38ef7d 100%)', '📊');
+  }
+
+  // 4. Biggest Purchase
+  let maxTxn = null;
+  debits.forEach(t => {
+    if (!maxTxn || t.amount > maxTxn.amount) maxTxn = t;
+  });
+  if (maxTxn) {
+    addCard('Biggest Purchase', fmtAmt(maxTxn.amount), `At ${maxTxn.name || maxTxn.desc} on ${maxTxn.date}`, 'linear-gradient(135deg, #8E2DE2 0%, #4A00E0 100%)', '💸');
+  }
+
+  // 5. Most Active Day (Count)
+  const dayCounts = {};
+  debits.forEach(t => {
+    dayCounts[t.date] = (dayCounts[t.date] || 0) + 1;
+  });
+  let maxDay = '';
+  let maxDayCount = 0;
+  Object.keys(dayCounts).forEach(d => {
+    if (dayCounts[d] > maxDayCount) {
+      maxDayCount = dayCounts[d];
+      maxDay = d;
+    }
+  });
+  if (maxDayCount > 0) {
+    addCard('Most Active Day', maxDayCount + ' swipes', `On ${maxDay}, your wallet didn't rest.`, 'linear-gradient(135deg, #FC466B 0%, #3F5EFB 100%)', '🔥');
+  }
+
+  // 6. Weekend Personality & Night Owl
+  let weekendSum = 0;
+  let lateNightCount = 0;
+  debits.forEach(t => {
+    if (t.dateObj) {
+      const day = t.dateObj.getDay();
+      if (day === 0 || day === 6) weekendSum += t.amount;
+      const h = t.dateObj.getHours();
+      if (h >= 22 || h < 5) lateNightCount++;
+    }
+  });
+  
+  if (totalD > 0) {
+    const weekendPct = (weekendSum / totalD) * 100;
+    if (weekendPct > 40) {
+      addCard('Spending DNA', 'Weekend Warrior', `${Math.round(weekendPct)}% of your spending happens on weekends.`, 'linear-gradient(135deg, #FF9933 0%, #66B2FF 100%)', '🎉');
+    } else {
+      addCard('Spending DNA', 'Weekday Worker', `${Math.round(100 - weekendPct)}% of your spending is strictly weekday business.`, 'linear-gradient(135deg, #654ea3 0%, #eaafc8 100%)', '💼');
+    }
+  }
+
+  // 7. Late night
+  if (debits.length > 0) {
+    const nightPct = (lateNightCount / debits.length) * 100;
+    if (nightPct > 10) {
+      addCard('Vibe Check', 'Night Owl', `${Math.round(nightPct)}% of transactions happen after 10 PM.`, 'linear-gradient(135deg, #232526 0%, #414345 100%)', '🦉');
+    }
+  }
+
+  // 8. Food Addiction Index & Shopping & Travel
+  let foodSum = 0;
+  let shopSum = 0;
+  let travelSum = 0;
+  debits.forEach(t => {
+    if (t.category === 'Food') foodSum += t.amount;
+    if (t.category === 'Shopping') shopSum += t.amount;
+    if (t.category === 'Travel') travelSum += t.amount;
+  });
+  if (totalD > 0) {
+    if (foodSum > totalD * 0.15) {
+      addCard('Food Addiction', Math.round((foodSum/totalD)*100) + '%', `Of your total spend went straight to your stomach.`, 'linear-gradient(135deg, #FF416C 0%, #FF4B2B 100%)', '🍔');
+    }
+    if (shopSum > totalD * 0.15) {
+      addCard('Shopping Index', Math.round((shopSum/totalD)*100) + '%', `Retail therapy is your middle name.`, 'linear-gradient(135deg, #00B4DB 0%, #0083B0 100%)', '🛍️');
+    }
+    if (travelSum > totalD * 0.05) {
+      addCard('Travel Bug', Math.round((travelSum/totalD)*100) + '%', `You're always on the move.`, 'linear-gradient(135deg, #56CCF2 0%, #2F80ED 100%)', '✈️');
+    }
+  }
+
+  document.getElementById('wrappedContent').innerHTML = cards.join('');
+  document.getElementById('wrappedModal').style.display = 'block';
+}
